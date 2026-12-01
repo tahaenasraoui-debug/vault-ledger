@@ -38,7 +38,7 @@ html {
 }
 
 body {
-  min-height: 100vh;
+  min-height: 100dvh;
   color: var(--paper);
   font-family: var(--sans);
   font-size: 14px;
