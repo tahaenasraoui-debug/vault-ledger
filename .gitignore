@@ -1,6 +1,8 @@
 node_modules/
 dist/
-docs/
+docs/*
+!docs/assets/
+!docs/assets/**
 vault-ledger-pages-docs.zip
 .DS_Store
 src-tauri/target/
