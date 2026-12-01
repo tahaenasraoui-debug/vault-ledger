@@ -248,7 +248,7 @@ function updateKpiCards(records: LedgerRecord[]): void {
     : docLabel;
 
   kpiConfidence.textContent =
-    records.length > 0 ? `${Math.round((confSum / records.length) * 100)}%` : "—";
+    records.length > 0 ? `${Math.round((confSum / records.length) * 100)}%` : "-";
 }
 
 function renderFilteredTable(): void {
@@ -459,7 +459,7 @@ async function handleExportCsv(): Promise<void> {
     });
     const currencySummary =
       summary.totals_by_currency.length > 0
-        ? ` — ${summary.totals_by_currency
+        ? `; ${summary.totals_by_currency
             .map((t) => `${money(t.total_debits)} ${t.currency}`)
             .join(", ")}`
         : "";

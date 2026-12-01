@@ -11,9 +11,13 @@ Local-first, air-gapped desktop app built with Rust and Tauri v2. Extracts line 
 
 ## Demo
 
-![VaultLedger dashboard](assets/image.png)
+![VaultLedger walkthrough](docs/assets/demo.gif)
 
 Live site: [https://tahaenasraoui-debug.github.io/vault-ledger/](https://tahaenasraoui-debug.github.io/vault-ledger/)
+
+| Desktop (`1440x900`) | Mobile (`390x844`) |
+| --- | --- |
+| ![VaultLedger desktop](docs/assets/desktop.png) | ![VaultLedger mobile](docs/assets/mobile.png) |
 
 ## System Architecture
 

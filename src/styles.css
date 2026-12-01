@@ -38,7 +38,7 @@ html {
 }
 
 body {
-  min-height: 100vh;
+  min-height: 100dvh;
   color: var(--paper);
   font-family: var(--sans);
   font-size: 14px;
@@ -66,10 +66,13 @@ body {
 
 .sr-only {
   position: absolute;
+  top: 0;
+  left: 0;
   width: 1px;
   height: 1px;
   overflow: hidden;
   clip: rect(0 0 0 0);
+  clip-path: inset(50%);
   white-space: nowrap;
 }
 
@@ -477,6 +480,7 @@ input:focus-visible,
 
 .total-parts {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   gap: 18px;
 }
@@ -550,6 +554,7 @@ input:focus-visible,
 }
 
 .table-wrap {
+  position: relative;
   overflow-x: auto;
 }
 
