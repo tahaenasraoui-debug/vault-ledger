@@ -7,6 +7,9 @@ import { ledgerView } from "./ui/ledger-view";
 import { recordPanel, type RecordPanel } from "./ui/record-panel";
 import { totalsView } from "./ui/totals-view";
 import type { AuditEvent, AuditReport, LedgerDocument, LedgerRecord, ReaderStatus, Source, Vault } from "./vault/types";
+import type { Moments } from "./desk/moments";
+import { setSound, soundOn } from "./desk/sound";
+import { sampleLedger } from "./vault/sample";
 import { WebVault } from "./vault/web-vault";
 
 type View = "ledger" | "totals" | "history";
@@ -56,7 +59,8 @@ const content = h("main");
 const side = h("div", { class: "side" });
 const tray = h("section", { class: "tray", "aria-label": "Documents being added", "aria-live": "polite" });
 
-document.getElementById("app")!.append(
+const app = document.getElementById("app")!;
+app.append(
   h("div", { class: "rail" }, h("p", { class: "brand" }, "VaultLedger"), nav, status),
   h(
     "div",
@@ -153,6 +157,7 @@ function renderStatus() {
   status.replaceChildren(
     h("p", { class: tamperMessage ? "bad" : "good" }, tamperMessage ? "Ledger does not match its history" : report ? "Ledger matches its history" : "Checking the ledger"),
     ...readerNote(),
+    ...(canShowDesk() ? [h("button", { class: "link", onclick: async () => { if (await mayLeavePanel()) { clearSearch(); view = "ledger"; setPanel(null); await showDesk(); } } }, "Back to the desk"), h("button", { class: "link", onclick: () => { setSound(!soundOn()); renderStatus(); } }, soundOn() ? "Turn sound off" : "Turn sound on")] : []),
   );
 }
 
@@ -252,8 +257,11 @@ function showRecord(id: string) {
       onSave: async (doc) => {
         await attempt(async () => {
           await vault.update(id, doc);
+          const scrolled = panel?.element.scrollTop ?? 0;
           await refresh();
           showRecord(id);
+          if (panel) panel.element.scrollTop = scrolled;
+          if (needsReview(record)) stampPanel();
           toast(`Saved ${doc.vendor_name}`);
         });
       },
@@ -273,6 +281,7 @@ async function openNew(source: Source | null, job?: Job) {
       if (job) removeJob(job);
       await refresh();
       showRecord(record.record_id);
+      slideIn(record);
       toast(`Added ${doc.vendor_name}`);
     });
   };
@@ -295,6 +304,7 @@ async function deleteRecord(record: LedgerRecord) {
   if (!confirmed) return;
   await attempt(async () => {
     await vault.remove(record.record_id);
+    if (panel && selectedId === record.record_id) play((m) => m.crumple(panel!.element, record.document));
     setPanel(null);
     await refresh();
     toast(`Deleted ${vendor_name}`);
@@ -347,9 +357,11 @@ async function work() {
     current.state = "reading";
     renderTray();
     try {
-      added.push(await vault.extract(current.source, (tokens) => { current.tokens = tokens; renderTray(); }));
+      const record = await vault.extract(current.source, (tokens) => { current.tokens = tokens; renderTray(); });
+      added.push(record);
       removeJob(current);
       await refresh();
+      slideIn(record);
     } catch (error) {
       current.state = "failed";
       current.message = messageOf(error);
@@ -389,6 +401,99 @@ window.addEventListener("keydown", (event) => {
   }
 });
 
+const DESK_SEEN = "vaultledger.desk-seen";
+const canShowDesk = () => !matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+let moments: Moments | null = null;
+
+/** Gets the 3D moments ready while nothing else is going on. Without them the ledger works the same. */
+function loadMoments() {
+  setTimeout(async () => {
+    if (moments || !canShowDesk()) return;
+    try {
+      moments = (await import("./desk/moments")).createMoments();
+    } catch (error) {
+      console.warn("The 3D moments are off:", messageOf(error));
+    }
+  }, 300);
+}
+
+/** Plays a moment for a change that is already saved. A failure here must not look like a failed save. */
+function play(moment: (moments: Moments) => void) {
+  if (!moments || !canShowDesk()) return;
+  try {
+    moment(moments);
+  } catch (error) {
+    console.warn("A 3D moment could not play:", messageOf(error));
+  }
+}
+
+const rowOf = (id: string) => content.querySelector<HTMLElement>(`[data-record="${CSS.escape(id)}"]`)?.closest("tr") ?? null;
+
+function isCovered(element: HTMLElement): boolean {
+  const box = element.getBoundingClientRect();
+  return !element.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+}
+
+/** Brings a new record's row into view and slides its receipt into it. */
+function slideIn(record: LedgerRecord) {
+  const id = record.record_id;
+  const row = rowOf(id);
+  if (row && isCovered(row)) row.scrollIntoView({ block: "center" });
+  // On a phone the open record covers the ledger, so the receipt lands on that instead.
+  const place = () => {
+    const current = rowOf(id);
+    if (current && !isCovered(current)) return current;
+    return selectedId === id ? (panel?.element.querySelector("h2") ?? null) : null;
+  };
+  play((m) => m.add(record.document, () => place()?.getBoundingClientRect() ?? null, () => rowOf(id)?.classList.add("landed")));
+}
+
+/** Stamps the journal entry of the open record. */
+function stampPanel() {
+  const entry = panel?.element.querySelector<HTMLElement>(".journal");
+  if (!entry) return;
+  play((m) =>
+    m.stamp(entry.getBoundingClientRect(), () => {
+      entry.closest(".panel")?.classList.add("thumped");
+      entry.parentElement?.insertBefore(h("div", { class: "checked-mark", "aria-hidden": "true" }, h("span", null, "Checked")), entry);
+    }),
+  );
+}
+
+/** The opening scene. Whatever goes wrong in it, the ledger is still there underneath. */
+async function showDesk() {
+  const openButton = h("button", { class: "button primary" }, "Open the ledger");
+  const hint = h("p", { class: "desk-hint" });
+  const sound = h("button", { class: "button", "aria-pressed": String(soundOn()), onclick: () => { setSound(!soundOn()); label(); } });
+  const label = () => { sound.textContent = soundOn() ? "Sound on" : "Sound off"; sound.setAttribute("aria-pressed", String(soundOn())); };
+  label();
+  const stage = h("div", { class: "desk" }, h("div", { class: "desk-words" }, h("p", { class: "desk-title" }, "Throw your receipts at it."), hint, h("div", { class: "desk-actions" }, openButton, sound)));
+  document.body.append(stage);
+  document.body.classList.add("at-desk");
+  app.inert = true;
+  let dropped: LedgerRecord | undefined;
+  try {
+    const { openDesk } = await import("./desk/desk");
+    localStorage.setItem(DESK_SEEN, "yes");
+    // Receipts are samples. One only opens a record if that same sample is in the ledger.
+    const recordFor = (doc: LedgerDocument) =>
+      records.find((r) => reader.state === "browser" && r.document.vendor_name === doc.vendor_name && r.document.transaction_date === doc.transaction_date);
+    const receipt = await openDesk({
+      app, stage, openButton, hint,
+      receipts: sampleLedger().map((entry) => entry.document),
+      rowFor: (doc) => content.querySelector<HTMLElement>(`[data-record="${CSS.escape(recordFor(doc)?.record_id ?? "")}"]`)?.closest("tr") ?? null,
+    });
+    dropped = receipt ? recordFor(receipt) : undefined;
+  } catch (error) {
+    console.warn("The desk scene could not run:", messageOf(error));
+  }
+  stage.remove();
+  document.body.classList.remove("at-desk");
+  app.inert = false;
+  if (dropped) showRecord(dropped.record_id);
+}
+
 async function start() {
   vault = "__TAURI_INTERNALS__" in window ? (await import("./vault/desktop-vault")).desktopVault : await WebVault.open(localStorage);
   vault.onReaderStatus((next) => {
@@ -404,6 +509,9 @@ async function start() {
   if (reader.state === "loading") reader = info.reader;
   renderTray();
   await refresh();
+  // Visitors to the site came to look. People opening the desktop app came to work.
+  if (canShowDesk() && (reader.state === "browser" || !localStorage.getItem(DESK_SEEN))) await showDesk();
+  loadMoments();
 }
 
 start().catch((error) => {

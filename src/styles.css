@@ -238,3 +238,36 @@ main { container-type: inline-size; }
 @media (pointer: coarse) {
   .button, input, select, nav button { min-height: 2.75rem; }
 }
+
+/* The opening desk. The app is laid out behind it at full size, because the book's page is painted
+   from it and it takes over at the end of the camera drop. */
+.at-desk { overflow: hidden; background: #4fa37c; }
+.at-desk #app { position: relative; z-index: 2; opacity: 0; background: var(--desk); transform-origin: 0 0; pointer-events: none; }
+.desk { position: fixed; inset: 0; z-index: 1; background: #4fa37c; overflow: hidden; }
+.desk canvas { position: absolute; inset: 0; touch-action: none; }
+.desk-words { position: absolute; left: clamp(1.25rem, 4vw, 4rem); bottom: clamp(1.25rem, 6vh, 4rem); max-width: 19rem; color: #fff; pointer-events: none; transition: opacity 0.2s; }
+.desk-title { font-size: clamp(2.5rem, 4.6vw, 4.25rem); font-weight: 800; line-height: 0.98; letter-spacing: -0.03em; text-wrap: balance; }
+.desk-hint { min-height: 2.9em; margin: 1rem 0 1.25rem; font-size: 1.0625rem; font-weight: 500; }
+.desk-actions { display: flex; gap: 0.5rem; }
+.desk-actions .button { min-height: 2.75rem; border-color: transparent; background: #fff; color: #14263d; pointer-events: auto; }
+.desk-actions .button.primary { background: #14263d; color: #fff; }
+.desk-actions .button:focus-visible { outline-color: #fff; }
+.desk.leaving .desk-words { opacity: 0; }
+.desk.leaving .button { pointer-events: none; }
+@media (prefers-color-scheme: dark) { .at-desk, .desk { background: #2f6b51; } }
+@media (max-aspect-ratio: 1) {
+  .desk-words { top: 1.25rem; bottom: auto; max-width: 22rem; }
+  .desk-title { font-size: 2.5rem; }
+  .desk-hint { margin: 0.5rem 0 0.875rem; }
+}
+
+/* 3D moments over the working ledger */
+.moments { position: fixed; inset: 0; z-index: 15; pointer-events: none; }
+.entry.landed td { animation: landed 0.7s ease-out; }
+@keyframes landed { from { background-color: color-mix(in srgb, var(--action) 35%, var(--sheet)); } }
+.panel.thumped { animation: thumped 0.16s ease-out; }
+@keyframes thumped { 30% { transform: translateY(4px); } }
+/* Takes no space: the mark lies over the journal entry that follows it. */
+.checked-mark { position: relative; z-index: 1; height: 0; pointer-events: none; animation: ink 2.4s ease-in forwards; }
+.checked-mark span { position: absolute; left: 50%; top: 0; padding: 0.3rem 0.9rem; border: 3px solid var(--margin); border-radius: 5px; color: var(--margin); font-size: 1.375rem; font-weight: 800; transform: translate(-50%, 2.2rem) rotate(-8deg); }
+@keyframes ink { 0%, 70% { opacity: 0.9; } 100% { opacity: 0; visibility: hidden; } }
