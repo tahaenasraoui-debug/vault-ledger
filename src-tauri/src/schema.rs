@@ -116,6 +116,18 @@ pub struct DatabaseAuditReport {
     pub integrity_valid: bool,
 }
 
+/// One entry of the append-only history, with the record as it stood after the change
+/// (or, for a deletion, just before it).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub event_id: i64,
+    pub record_id: String,
+    pub event_type: String,
+    pub occurred_at_utc: String,
+    pub snapshot: LedgerRecord,
+    pub event_chain_hash: String,
+}
+
 const VALID_ISO_4217_CURRENCIES: &[&str] = &[
     "USD", "EUR", "MAD", "GBP", "CAD", "CHF", "JPY", "AUD", "NZD", "SEK", "NOK", "DKK", "PLN",
     "CZK", "HUF", "RON", "BGN", "TRY", "AED", "SAR", "QAR", "KWD", "BHD", "OMR", "JOD", "EGP",
@@ -227,6 +239,14 @@ impl ExtractedDocument {
         }
 
         Ok(())
+    }
+
+    /// Zero-pads dates such as `2026-1-5`. Only called on writes: stored rows are hashed
+    /// as written, so changing them during verification would look like tampering.
+    pub fn normalize_date(&mut self) {
+        if let Ok(date) = NaiveDate::parse_from_str(self.transaction_date.trim(), "%Y-%m-%d") {
+            self.transaction_date = date.format("%Y-%m-%d").to_string();
+        }
     }
 
     pub fn compute_audit_digest(&self, record_id: &str) -> String {
@@ -341,6 +361,30 @@ mod tests {
         assert_eq!(doc.currency, "EUR");
         assert_eq!(doc.tax_rate_percent, Some(19.0));
         assert_eq!(doc.confidence_score, 1.0);
+    }
+
+    // The same vector is asserted in src/vault/web-vault.test.ts, so the browser build and
+    // the desktop app cannot drift apart on how records are hashed.
+    #[test]
+    fn hashes_match_the_shared_vector() {
+        let mut doc = valid_doc();
+        doc.validate_and_reconcile().unwrap();
+        let row = doc.compute_audit_digest("rec-1");
+        let chain = compute_record_chain_hash(
+            GENESIS_CHAIN_HASH,
+            "rec-1",
+            &"a".repeat(64),
+            "2026-10-07T09:00:00Z",
+            &row,
+        );
+        assert_eq!(
+            row,
+            "95454d3eee53bd2192d9eda7105f3e53471e7b918bd636889a493cb09f43ae6e"
+        );
+        assert_eq!(
+            chain,
+            "0b5b1ee940c43ee11724e3c8c3ec773d635c7f11af738a38f315736d46cdbd69"
+        );
     }
 
     #[test]

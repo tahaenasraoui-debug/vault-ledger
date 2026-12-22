@@ -6,28 +6,26 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum VaultError {
-    #[error("Filesystem access failure on path '{path}': {source}")]
+    #[error("Could not open '{path}': {source}")]
     Io {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
 
-    #[error("Unsupported or unrecognized document format at '{path}': {reason}")]
+    #[error("'{path}' is not a PDF or a supported image: {reason}")]
     UnsupportedFormat { path: PathBuf, reason: String },
 
-    #[error("PDF structure parsing failed for '{path}': {details}")]
+    #[error("Could not read the PDF '{path}': {details}")]
     PdfExtraction { path: PathBuf, details: String },
 
-    #[error("Image decoding or rasterization failed for '{path}': {details}")]
+    #[error("Could not read the image '{path}': {details}")]
     ImageDecoding { path: PathBuf, details: String },
 
-    #[error("Offline OCR engine failure: {details}")]
+    #[error("Text recognition failed: {details}")]
     OcrExecution { details: String },
 
-    #[error(
-        "Document yielded zero extractable text after both native stream and OCR passes: '{path}'"
-    )]
+    #[error("No text was found in '{path}'")]
     EmptyDocumentText { path: PathBuf },
 
     #[error("Cryptographic integrity mismatch for bundled asset '{asset}': expected SHA-256 {expected}, computed {actual}")]
@@ -37,28 +35,28 @@ pub enum VaultError {
         actual: String,
     },
 
-    #[error("Local LLM tensor/GGUF runtime error: {details}")]
+    #[error("The language model failed: {details}")]
     ModelInference { details: String },
 
-    #[error("Tokenizer initialization or encoding failure: {details}")]
+    #[error("The tokenizer failed: {details}")]
     Tokenizer { details: String },
 
-    #[error("LLM failed to produce a valid JSON object within {tokens_generated} tokens. Raw output: {raw_output}")]
+    #[error("The figures in this document could not be worked out")]
     MalformedModelJson {
         tokens_generated: usize,
         raw_output: String,
     },
 
-    #[error("Extracted financial data failed accounting validation: {violation}")]
+    #[error("These figures cannot be posted: {violation}")]
     AccountingValidation { violation: String },
 
-    #[error("Double-entry CSV export failure at '{path}': {details}")]
+    #[error("Could not write '{path}': {details}")]
     CsvExport { path: PathBuf, details: String },
 
-    #[error("Offline SQLite storage error: {details}")]
+    #[error("The ledger file could not be used: {details}")]
     DatabaseStorage { details: String },
 
-    #[error("CRITICAL TAMPER ALERT on record '{record_id}': {reason} (expected {expected_hash}, computed {computed_hash})")]
+    #[error("{reason} (record {record_id}).")]
     DatabaseTamperDetected {
         record_id: String,
         reason: String,
@@ -66,11 +64,20 @@ pub enum VaultError {
         computed_hash: String,
     },
 
-    #[error("Internal concurrency or background worker join failure: {details}")]
+    #[error("Something went wrong inside VaultLedger: {details}")]
     Concurrency { details: String },
 
-    #[error("Requested ledger record ID '{record_id}' was not found in the SQLite vault")]
+    #[error("This record is no longer in the ledger ({record_id})")]
     RecordNotFound { record_id: String },
+
+    #[error("This file is already in the ledger as '{vendor_name}' ({transaction_date})")]
+    DuplicateDocument {
+        vendor_name: String,
+        transaction_date: String,
+    },
+
+    #[error("Document reading is not available: {details}")]
+    EngineUnavailable { details: String },
 }
 
 #[derive(Serialize)]
@@ -100,6 +107,8 @@ impl VaultError {
             VaultError::DatabaseTamperDetected { .. } => "ERR_SQLITE_TAMPER_DETECTED",
             VaultError::Concurrency { .. } => "ERR_WORKER_PANIC",
             VaultError::RecordNotFound { .. } => "ERR_RECORD_NOT_FOUND",
+            VaultError::DuplicateDocument { .. } => "ERR_DUPLICATE_DOCUMENT",
+            VaultError::EngineUnavailable { .. } => "ERR_ENGINE_UNAVAILABLE",
         }
     }
 
@@ -121,6 +130,8 @@ impl VaultError {
             VaultError::DatabaseTamperDetected { .. } => false,
             VaultError::Concurrency { .. } => false,
             VaultError::RecordNotFound { .. } => true,
+            VaultError::DuplicateDocument { .. } => true,
+            VaultError::EngineUnavailable { .. } => true,
         }
     }
 }
@@ -150,7 +161,9 @@ impl Serialize for VaultError {
                 | VaultError::CsvExport { .. }
                 | VaultError::DatabaseStorage { .. }
                 | VaultError::Concurrency { .. }
-                | VaultError::RecordNotFound { .. } => None,
+                | VaultError::RecordNotFound { .. }
+                | VaultError::DuplicateDocument { .. }
+                | VaultError::EngineUnavailable { .. } => None,
             },
         };
         envelope.serialize(serializer)

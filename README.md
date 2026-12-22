@@ -1,25 +1,38 @@
 # VaultLedger
 
-Local-first, air-gapped desktop app built with Rust and Tauri v2. Extracts line items from PDF invoices and receipt photos using an on-device quantized Gemma 2B model (Candle), stores records in a SHA-256 hash-chained SQLite database, and exports balanced double-entry general ledger CSVs.
+A desktop ledger for invoices and receipts that never sends them anywhere. Drop in a PDF or a photo: a language model on your own computer reads the vendor, date and amounts, you check anything it was unsure of, and the result is exported as a balanced double-entry CSV.
 
-## Air-Gap Enforcement
+![The ledger, with one record open for checking](docs/assets/desktop.png)
 
-* **Direct Dependency & Build-Time Enforcement:** `src-tauri/Cargo.toml` declares zero HTTP/network client crates and explicitly disables `tokenizers`' default `http` feature (`default-features = false, features = ["fancy-regex"]`). At compile time, `src-tauri/build.rs` inspects `src-tauri/Cargo.toml` dependency tables and build environment flags (`DEP_CURL*`, `CARGO_FEATURE_HTTP*`), failing the build if any forbidden HTTP/network client crate (`reqwest`, `curl`, `curl-sys`, `hyper`, `ureq`, `isahc`, `surf`, `tauri-plugin-http`) is added.
-  * *Transparency note on `Cargo.lock`:* Because Cargo resolves all platform targets into `Cargo.lock`, `reqwest` and `hyper` appear in `src-tauri/Cargo.lock` as mobile-only (`android`/iOS) transitive dependencies of `tauri`. On desktop targets (Linux, macOS, Windows), neither `reqwest` nor `hyper` is compiled into the binary (verifiable via `cargo tree -i reqwest` / `cargo tree -i hyper`); Tauri only compiles the transport-free `http` types crate for local `ipc://` and `asset://` protocol handling.
-* **Memory Safety:** Compiled with `#![forbid(unsafe_code)]` across the entire VaultLedger Rust codebase (enforced in both `Cargo.toml` `[lints.rust]` and module attributes).
-* **Locked CSP & Capabilities:** Tauri v2 capability sandboxing (`src-tauri/capabilities/airgap.json`) and strict CSP (`src-tauri/tauri.conf.json`) restrict IPC strictly to local `ipc://` and `asset://` origins with external origins blocked and no HTTP or shell plugins enabled.
+[Try it in your browser](https://tahaenasraoui-debug.github.io/vault-ledger/). The browser version is a working ledger with sample records, but it cannot read documents. That needs the desktop app.
 
-## Demo
+## What it does
 
-![VaultLedger walkthrough](docs/assets/demo.gif)
+* **Add documents** by dropping them on the window or picking several at once. They are read one after another, and the same file cannot be added twice.
+* **Enter records by hand**, with or without a file attached. This works even when the models are not installed.
+* **Check what the model was unsure of.** Records read with less than 80% confidence are marked until you confirm the figures.
+* **See the entry before it is posted.** Net and tax add up to the total as you type, next to the debit and credit lines they produce.
+* **Total and export a month, quarter or year.** Each currency gets its own trial balance; currencies are never added together.
+* **Look back at every change.** The history keeps each addition, correction and deletion, and shows what changed.
 
-Live site: [https://tahaenasraoui-debug.github.io/vault-ledger/](https://tahaenasraoui-debug.github.io/vault-ledger/)
+| Totals and export | Dark mode | Narrow window |
+| --- | --- | --- |
+| ![Trial balance for each currency](docs/assets/totals.png) | ![The ledger in dark mode](docs/assets/dark.png) | ![The ledger at phone width](docs/assets/mobile.png) |
 
-| Desktop (`1440x900`) | Mobile (`390x844`) |
-| --- | --- |
-| ![VaultLedger desktop](docs/assets/desktop.png) | ![VaultLedger mobile](docs/assets/mobile.png) |
+## How tampering is detected
 
-## System Architecture
+Each record is hashed together with the one before it, and each change is added to a second chain that is never rewritten. VaultLedger checks both when it starts and before every write or export. It also replays the history and compares the result with the ledger, so a row removed directly from the database is noticed too. If anything does not match, the ledger still opens for reading, but adding, editing and exporting are blocked.
+
+This detects changes made by someone who edits the database file. It does not stop someone who also recomputes every hash: the chain is not signed with a key.
+
+## No network access
+
+* `src-tauri/build.rs` fails the build if an HTTP client crate (`reqwest`, `curl`, `hyper`, `ureq` and others) is added as a dependency.
+* `reqwest` and `hyper` do appear in `Cargo.lock`, as mobile-only dependencies of Tauri. They are not compiled into the desktop app; check with `cargo tree -i reqwest`.
+* The content security policy blocks every external origin. The only plugin is the system open and save dialog.
+* The Rust code is compiled with `#![forbid(unsafe_code)]`.
+
+## How it works
 
 ```mermaid
 flowchart LR
@@ -50,7 +63,7 @@ flowchart LR
 | **Hybrid Document Ingestion** | `lopdf` + `image` + `ocrs` (`rten` neural weights) | Extracts native PDF text in milliseconds; automatically falls back to contrast-enhanced offline OCR for scanned receipts. |
 | **Embedded GGUF Inference** | `candle-core` + `candle-transformers` | Runs quantized **Gemma 2B Instruct** locally on CPU/Metal/CUDA with real-time token streaming over Tauri v2 events. |
 | **Deterministic Accounting Math** | `schemars` + Fixed-Point Integer Cents (`i64`) | Enforces ISO-8601 dates, ISO-4217 currencies (`MAD`, `USD`, `EUR`, etc.), and reconciles `net + tax == total` without IEEE-754 float drift. |
-| **Tamper-Evident SQLite Vault** | `rusqlite` (WAL mode) + `sha2` | Every row is cryptographically chained (`prev_chain_hash -> chain_hash`) alongside an append-only `ledger_audit_events` log. Out-of-band DB edits trigger an immediate tamper alert. |
+| **Tamper-Evident SQLite Vault** | `rusqlite` (WAL mode) + `sha2` | Every row is cryptographically chained (`prev_chain_hash -> chain_hash`) alongside an append-only `ledger_audit_events` log. Edits made outside the app are reported and block further writes. |
 | **Double-Entry Tax Exporter** | `csv` + Atomic Temp-Write & `sync_all` | Expands each invoice into balanced **DEBIT** (Expense GL + `2210-VAT-INPUT`) and **CREDIT** (`2000-AP-CLEARING`) journal rows and verifies the trial balance before atomic file rename. |
 
 ## General Ledger Account Mapping
@@ -77,8 +90,11 @@ vault-ledger/
 ├── tsconfig.json               # Strict TypeScript compiler configuration
 ├── vite.config.ts              # Vite bundler config
 ├── src/
-│   ├── main.ts                 # Tauri v2 IPC bindings, live token stream listener, KPI & modal logic
-│   └── styles.css              # Design tokens and responsive layout rules
+│   ├── main.ts                 # App state, navigation and the document queue
+│   ├── ledger.ts               # Accounts, totals, periods, journal lines and CSV
+│   ├── styles.css              # Design tokens and layout
+│   ├── ui/                     # Ledger, record, totals and history views
+│   └── vault/                  # The desktop (Tauri) and browser (localStorage) vaults
 └── src-tauri/
     ├── Cargo.toml              # Pure-Rust dependency manifest (#![forbid(unsafe_code)])
     ├── build.rs                # Compile-time air-gap enforcement gate
@@ -104,7 +120,7 @@ vault-ledger/
 
 ### 1. Prerequisites
 
-Ensure you have **Rust (1.79+)** and **Node.js (18+)** installed.
+Ensure you have **Rust (1.82+)** and **Node.js (18+)** installed.
 
 * **Arch Linux system dependencies:**
 
@@ -122,7 +138,7 @@ cd vault-ledger
 
 ### 2. Download & Place Required Local Model Files
 
-Because model weights are large and gitignored, VaultLedger expects **4 local model files** under `src-tauri/resources/` (matching `src-tauri/src/lib.rs` and `src-tauri/tauri.conf.json`) before running or bundling the Tauri desktop app:
+Because model weights are large and gitignored, they are not in the repository. The app starts without them, and you can enter records by hand, but reading documents needs all **4 files** under `src-tauri/resources/`. Release bundles require them. An installed app also looks in its own data folder, which it shows in the sidebar when a file is missing.
 
 | Required Path | Description & Source |
 | --- | --- |
@@ -145,7 +161,7 @@ curl -fL -o src-tauri/resources/ocr/text-recognition.rten \
 
 Then place `gemma-2b-it-q4_k_m.gguf` and `tokenizer.json` inside `src-tauri/resources/models/`.
 
-> **Note:** To preview the UI in a browser without downloading the local models, run `npm ci && npm run dev` — outside the Tauri runtime, `src/demo.ts` automatically provides offline sample data.
+> **Note:** To preview the UI in a browser without downloading the local models, run `npm ci && npm run dev` — outside Tauri, `src/vault/web-vault.ts` keeps a ledger in the browser, starting with sample records.
 
 ### 3. Run in Development Mode
 
@@ -169,6 +185,7 @@ Contributions, bug reports, and feature suggestions are welcome. For larger chan
 3. Run the local checks before opening a PR:
 
    ```bash
+   npm test
    npx tsc --noEmit
    npm run build
    (cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)

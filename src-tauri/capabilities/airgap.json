@@ -1,10 +1,12 @@
 {
   "identifier": "airgap-core-capability",
-  "description": "Strict local-only IPC capability with zero external network or shell access.",
+  "description": "Local IPC plus the system open and save dialogs. No network, shell or general file access.",
   "windows": ["main"],
   "permissions": [
     "core:default",
     "core:event:allow-listen",
-    "core:event:allow-emit"
+    "core:event:allow-emit",
+    "dialog:allow-open",
+    "dialog:allow-save"
   ]
 }

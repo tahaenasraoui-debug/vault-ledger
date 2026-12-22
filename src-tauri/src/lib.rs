@@ -11,23 +11,48 @@ use crate::error::VaultError;
 use crate::exporter::{export_double_entry_ledger, ExportSummary};
 use crate::inference::GemmaExtractionEngine;
 use crate::ingestion::DocumentIngestor;
-use crate::schema::{DatabaseAuditReport, ExtractedDocument, LedgerRecord};
+use crate::schema::{
+    AuditEvent, DatabaseAuditReport, ExtractedDocument, LedgerRecord, GENESIS_CHAIN_HASH,
+};
 use crate::storage::SqliteLedgerStore;
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
+const MODEL_FILES: [&str; 4] = [
+    "models/gemma-2b-it-q4_k_m.gguf",
+    "models/tokenizer.json",
+    "ocr/text-detection.rten",
+    "ocr/text-recognition.rten",
+];
+
+/// Marks a record entered by hand without a document behind it.
+const NO_SOURCE_SHA256: &str = GENESIS_CHAIN_HASH;
+
+pub struct DocumentReader {
+    ingestor: DocumentIngestor,
+    llm: GemmaExtractionEngine,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ReaderStatus {
+    Loading,
+    Ready { model_sha256: String },
+    MissingFiles { folder: String, files: Vec<String> },
+    Failed { details: String },
+}
+
 pub struct AppState {
-    pub ingestor: Arc<DocumentIngestor>,
-    pub llm_engine: Arc<Mutex<GemmaExtractionEngine>>,
-    pub sqlite_store: Arc<Mutex<SqliteLedgerStore>>,
-    pub model_sha256: String,
+    reader: Arc<Mutex<Option<DocumentReader>>>,
+    reader_status: Arc<Mutex<ReaderStatus>>,
+    store: Arc<Mutex<SqliteLedgerStore>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -38,13 +63,36 @@ pub struct InferenceProgressEvent {
 }
 
 #[derive(Clone, Serialize)]
-pub struct AirGapStatusReport {
-    pub airgap_enforced: bool,
-    pub unsafe_code_forbidden: bool,
-    pub model_loaded: bool,
-    pub model_sha256: String,
+pub struct VaultInfo {
     pub database_path: String,
-    pub audit_report: DatabaseAuditReport,
+    pub reader: ReaderStatus,
+}
+
+fn lock<'a, T>(mutex: &'a Mutex<T>, what: &str) -> Result<MutexGuard<'a, T>, VaultError> {
+    mutex.lock().map_err(|_| VaultError::Concurrency {
+        details: format!("{} is unusable after an earlier failure.", what),
+    })
+}
+
+async fn run_blocking<T, F>(work: F) -> Result<T, VaultError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, VaultError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| VaultError::Concurrency {
+            details: format!("Background worker failed: {}", err),
+        })?
+}
+
+async fn with_store<T, F>(state: &State<'_, AppState>, work: F) -> Result<T, VaultError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut SqliteLedgerStore) -> Result<T, VaultError> + Send + 'static,
+{
+    let store = Arc::clone(&state.store);
+    run_blocking(move || work(&mut *lock(&store, "The ledger database")?)).await
 }
 
 fn resolve_home_dir() -> Option<PathBuf> {
@@ -98,85 +146,121 @@ pub(crate) fn expand_tilde_with_home(
     Ok(path.to_path_buf())
 }
 
+fn resolve_source(file_path: &str) -> Result<(PathBuf, String), VaultError> {
+    let expanded = expand_tilde_path(Path::new(file_path))?;
+    let path = fs::canonicalize(&expanded).map_err(|source| VaultError::Io {
+        path: expanded,
+        source,
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown_document")
+        .to_string();
+    Ok((path, name))
+}
+
+fn reject_duplicate(store: &SqliteLedgerStore, source_sha256: &str) -> Result<(), VaultError> {
+    match store.find_by_source(source_sha256)? {
+        Some(existing) => Err(VaultError::DuplicateDocument {
+            vendor_name: existing.document.vendor_name,
+            transaction_date: existing.document.transaction_date,
+        }),
+        None => Ok(()),
+    }
+}
+
 #[tauri::command]
 async fn ingest_and_extract_document(
     app: AppHandle,
     state: State<'_, AppState>,
     file_path: String,
 ) -> Result<LedgerRecord, VaultError> {
-    let path_buf = expand_tilde_path(Path::new(&file_path))?;
-    let canonical_path = fs::canonicalize(&path_buf).map_err(|source| VaultError::Io {
-        path: path_buf.clone(),
-        source,
-    })?;
+    let reader = Arc::clone(&state.reader);
+    let store = Arc::clone(&state.store);
 
-    let file_name = canonical_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unknown_document")
-        .to_string();
+    run_blocking(move || {
+        let (path, file_name) = resolve_source(&file_path)?;
+        // Checked before reading: extraction takes far longer than hashing the file.
+        reject_duplicate(
+            &*lock(&store, "The ledger database")?,
+            &compute_file_sha256(&path)?,
+        )?;
 
-    let ingestor = Arc::clone(&state.ingestor);
-    let llm_engine = Arc::clone(&state.llm_engine);
-    let sqlite_store = Arc::clone(&state.sqlite_store);
-    let app_handle = app.clone();
-    let file_name_for_worker = file_name.clone();
-
-    tokio::task::spawn_blocking(move || -> Result<LedgerRecord, VaultError> {
-        let ingestion_result = ingestor.ingest_file(&canonical_path)?;
-
-        let extracted_doc = {
-            let mut engine_guard = llm_engine.lock().map_err(|_| VaultError::Concurrency {
-                details: "LLM inference mutex was poisoned by a prior thread failure.".to_string(),
-            })?;
-
-            engine_guard.extract_structured_document(
-                &ingestion_result.extracted_text,
-                |token_count, token_piece| {
-                    let _ = app_handle.emit(
+        let (ingested, document) = {
+            let mut guard = lock(&reader, "The document reader")?;
+            let reader = guard
+                .as_mut()
+                .ok_or_else(|| VaultError::EngineUnavailable {
+                    details: "the language model is not loaded".to_string(),
+                })?;
+            let ingested = reader.ingestor.ingest_file(&path)?;
+            let document = reader.llm.extract_structured_document(
+                &ingested.extracted_text,
+                |tokens_generated, piece| {
+                    let _ = app.emit(
                         "vault://inference-progress",
                         InferenceProgressEvent {
-                            file_name: file_name_for_worker.clone(),
-                            tokens_generated: token_count,
-                            latest_token: token_piece.to_string(),
+                            file_name: file_name.clone(),
+                            tokens_generated,
+                            latest_token: piece.to_string(),
                         },
                     );
                 },
-            )?
+            )?;
+            (ingested, document)
         };
 
-        let mut db_guard = sqlite_store.lock().map_err(|_| VaultError::Concurrency {
-            details: "SQLite store mutex was poisoned.".to_string(),
-        })?;
-
-        db_guard.insert_record(
+        let mut store = lock(&store, "The ledger database")?;
+        reject_duplicate(&store, &ingested.sha256_hex)?;
+        store.insert_record(
             Uuid::new_v4().to_string(),
-            file_name_for_worker,
-            ingestion_result.sha256_hex,
-            ingestion_result.extraction_method,
+            file_name,
+            ingested.sha256_hex,
+            ingested.extraction_method,
             Utc::now().to_rfc3339(),
-            extracted_doc,
+            document,
         )
     })
     .await
-    .map_err(|join_err| VaultError::Concurrency {
-        details: format!("Blocking extraction worker failed to join: {}", join_err),
-    })?
+}
+
+#[tauri::command]
+async fn create_manual_record(
+    state: State<'_, AppState>,
+    document: ExtractedDocument,
+    source_path: Option<String>,
+) -> Result<LedgerRecord, VaultError> {
+    with_store(&state, move |store| {
+        let (file_name, source_sha256) = match source_path {
+            Some(raw) => {
+                let (path, name) = resolve_source(&raw)?;
+                let sha256 = compute_file_sha256(&path)?;
+                reject_duplicate(store, &sha256)?;
+                (name, sha256)
+            }
+            None => (String::new(), NO_SOURCE_SHA256.to_string()),
+        };
+        store.insert_record(
+            Uuid::new_v4().to_string(),
+            file_name,
+            source_sha256,
+            "MANUAL".to_string(),
+            Utc::now().to_rfc3339(),
+            document,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
 async fn list_ledger_records(state: State<'_, AppState>) -> Result<Vec<LedgerRecord>, VaultError> {
-    let sqlite_store = Arc::clone(&state.sqlite_store);
-    tokio::task::spawn_blocking(move || -> Result<Vec<LedgerRecord>, VaultError> {
-        let db_guard = sqlite_store.lock().map_err(|_| VaultError::Concurrency {
-            details: "SQLite store mutex was poisoned.".to_string(),
-        })?;
-        db_guard.list_records()
-    })
-    .await
-    .map_err(|join_err| VaultError::Concurrency {
-        details: format!("SQLite list_records worker failed to join: {}", join_err),
-    })?
+    with_store(&state, |store| store.list_records()).await
+}
+
+#[tauri::command]
+async fn list_audit_events(state: State<'_, AppState>) -> Result<Vec<AuditEvent>, VaultError> {
+    with_store(&state, |store| store.list_audit_events()).await
 }
 
 #[tauri::command]
@@ -185,17 +269,10 @@ async fn update_ledger_record(
     record_id: String,
     updated_document: ExtractedDocument,
 ) -> Result<LedgerRecord, VaultError> {
-    let sqlite_store = Arc::clone(&state.sqlite_store);
-    tokio::task::spawn_blocking(move || -> Result<LedgerRecord, VaultError> {
-        let mut db_guard = sqlite_store.lock().map_err(|_| VaultError::Concurrency {
-            details: "SQLite store mutex was poisoned.".to_string(),
-        })?;
-        db_guard.update_record(&record_id, updated_document)
+    with_store(&state, move |store| {
+        store.update_record(&record_id, updated_document)
     })
     .await
-    .map_err(|join_err| VaultError::Concurrency {
-        details: format!("SQLite update_record worker failed to join: {}", join_err),
-    })?
 }
 
 #[tauri::command]
@@ -203,182 +280,176 @@ async fn delete_ledger_record(
     state: State<'_, AppState>,
     record_id: String,
 ) -> Result<DatabaseAuditReport, VaultError> {
-    let sqlite_store = Arc::clone(&state.sqlite_store);
-    tokio::task::spawn_blocking(move || -> Result<DatabaseAuditReport, VaultError> {
-        let mut db_guard = sqlite_store.lock().map_err(|_| VaultError::Concurrency {
-            details: "SQLite store mutex was poisoned.".to_string(),
-        })?;
-        db_guard.delete_record(&record_id)
-    })
-    .await
-    .map_err(|join_err| VaultError::Concurrency {
-        details: format!("SQLite delete_record worker failed to join: {}", join_err),
-    })?
+    with_store(&state, move |store| store.delete_record(&record_id)).await
 }
 
 #[tauri::command]
 async fn verify_ledger_audit_chain(
     state: State<'_, AppState>,
 ) -> Result<DatabaseAuditReport, VaultError> {
-    let sqlite_store = Arc::clone(&state.sqlite_store);
-    tokio::task::spawn_blocking(move || -> Result<DatabaseAuditReport, VaultError> {
-        let db_guard = sqlite_store.lock().map_err(|_| VaultError::Concurrency {
-            details: "SQLite store mutex was poisoned.".to_string(),
-        })?;
-        db_guard.verify_full_chain()
-    })
-    .await
-    .map_err(|join_err| VaultError::Concurrency {
-        details: format!(
-            "SQLite audit verification worker failed to join: {}",
-            join_err
-        ),
-    })?
+    with_store(&state, |store| store.verify_full_chain()).await
+}
+
+fn parse_bound(bound: Option<String>) -> Result<Option<NaiveDate>, VaultError> {
+    bound
+        .map(|raw| {
+            NaiveDate::parse_from_str(&raw, "%Y-%m-%d").map_err(|err| {
+                VaultError::AccountingValidation {
+                    violation: format!("'{}' is not a valid date: {}", raw, err),
+                }
+            })
+        })
+        .transpose()
+}
+
+/// Keeps the records dated within `from..=to`. A missing bound is open.
+fn within_period(
+    records: Vec<LedgerRecord>,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+) -> Vec<LedgerRecord> {
+    records
+        .into_iter()
+        .filter(|record| {
+            NaiveDate::parse_from_str(&record.document.transaction_date, "%Y-%m-%d")
+                .map(|date| from.is_none_or(|f| date >= f) && to.is_none_or(|t| date <= t))
+                .unwrap_or(false)
+        })
+        .collect()
 }
 
 #[tauri::command]
 async fn export_double_entry_csv(
     state: State<'_, AppState>,
     destination_path: String,
+    from: Option<String>,
+    to: Option<String>,
 ) -> Result<ExportSummary, VaultError> {
-    let sqlite_store = Arc::clone(&state.sqlite_store);
-    let dest_path_buf = expand_tilde_path(Path::new(&destination_path))?;
+    let destination = expand_tilde_path(Path::new(&destination_path))?;
+    let (from, to) = (parse_bound(from)?, parse_bound(to)?);
 
-    tokio::task::spawn_blocking(move || -> Result<ExportSummary, VaultError> {
-        let records_snapshot = {
-            let db_guard = sqlite_store.lock().map_err(|_| VaultError::Concurrency {
-                details: "SQLite store mutex was poisoned.".to_string(),
-            })?;
-            db_guard.verify_full_chain()?;
-            db_guard.list_records()?
-        };
-
-        export_double_entry_ledger(&records_snapshot, &dest_path_buf)
+    with_store(&state, move |store| {
+        store.verify_full_chain()?;
+        let records = within_period(store.list_records()?, from, to);
+        export_double_entry_ledger(&records, &destination)
     })
     .await
-    .map_err(|join_err| VaultError::Concurrency {
-        details: format!("CSV export worker failed to join: {}", join_err),
-    })?
 }
 
 #[tauri::command]
-async fn verify_airgap_integrity(
-    state: State<'_, AppState>,
-) -> Result<AirGapStatusReport, VaultError> {
-    let sqlite_store = Arc::clone(&state.sqlite_store);
-    let model_sha256 = state.model_sha256.clone();
-
-    tokio::task::spawn_blocking(move || -> Result<AirGapStatusReport, VaultError> {
-        let db_guard = sqlite_store.lock().map_err(|_| VaultError::Concurrency {
-            details: "SQLite store mutex was poisoned.".to_string(),
-        })?;
-        let audit_report = db_guard.verify_full_chain()?;
-        let database_path = db_guard.database_path().display().to_string();
-
-        Ok(AirGapStatusReport {
-            airgap_enforced: true,
-            unsafe_code_forbidden: true,
-            model_loaded: true,
-            model_sha256,
-            database_path,
-            audit_report,
+async fn get_vault_info(state: State<'_, AppState>) -> Result<VaultInfo, VaultError> {
+    let reader = lock(&state.reader_status, "The document reader")?.clone();
+    with_store(&state, move |store| {
+        Ok(VaultInfo {
+            database_path: store.database_path().display().to_string(),
+            reader,
         })
     })
     .await
-    .map_err(|join_err| VaultError::Concurrency {
-        details: format!("Air-gap integrity worker failed to join: {}", join_err),
-    })?
 }
 
 fn compute_file_sha256(path: &Path) -> Result<String, VaultError> {
-    let bytes = fs::read(path).map_err(|source| VaultError::Io {
+    let io_error = |source| VaultError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
+    };
+    let mut file = fs::File::open(path).map_err(io_error)?;
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    std::io::copy(&mut file, &mut hasher).map_err(io_error)?;
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Finds each model file in the bundled resources or in the user's own folder.
+fn locate_model_files(app: &AppHandle, user_folder: &Path) -> Result<Vec<PathBuf>, ReaderStatus> {
+    let mut found = Vec::new();
+    let mut missing = Vec::new();
+
+    for file in MODEL_FILES {
+        let bundled = app
+            .path()
+            .resolve(format!("resources/{}", file), BaseDirectory::Resource)
+            .ok();
+        match bundled
+            .into_iter()
+            .chain([user_folder.join(file)])
+            .find(|path| path.is_file())
+        {
+            Some(path) => found.push(path),
+            None => missing.push(file.to_string()),
+        }
+    }
+
+    if missing.is_empty() {
+        Ok(found)
+    } else {
+        Err(ReaderStatus::MissingFiles {
+            folder: user_folder.display().to_string(),
+            files: missing,
+        })
+    }
+}
+
+fn load_reader(files: &[PathBuf]) -> Result<(DocumentReader, String), VaultError> {
+    let model_sha256 = compute_file_sha256(&files[0])?;
+    let llm = GemmaExtractionEngine::load_from_disk(&files[0], &files[1])?;
+    let ingestor = DocumentIngestor::new(&files[2], &files[3])?;
+    Ok((DocumentReader { ingestor, llm }, model_sha256))
+}
+
+/// Loads the models on a background thread, so the ledger is usable straight away and stays
+/// usable when the models are missing.
+fn spawn_reader_loader(app: AppHandle, user_folder: PathBuf) {
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let status = match locate_model_files(&app, &user_folder) {
+            Err(missing) => missing,
+            Ok(files) => match load_reader(&files) {
+                Ok((reader, model_sha256)) => {
+                    if let Ok(mut slot) = state.reader.lock() {
+                        *slot = Some(reader);
+                    }
+                    ReaderStatus::Ready { model_sha256 }
+                }
+                Err(err) => ReaderStatus::Failed {
+                    details: err.to_string(),
+                },
+            },
+        };
+        if let Ok(mut current) = state.reader_status.lock() {
+            *current = status.clone();
+        }
+        let _ = app.emit("vault://reader-status", status);
+    });
 }
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let resolver = app.path();
-
-            let gguf_path = resolver
-                .resolve(
-                    "resources/models/gemma-2b-it-q4_k_m.gguf",
-                    BaseDirectory::Resource,
-                )
-                .map_err(|e| {
-                    Box::new(VaultError::ModelInference {
-                        details: e.to_string(),
-                    })
-                })?;
-
-            let tokenizer_path = resolver
-                .resolve("resources/models/tokenizer.json", BaseDirectory::Resource)
-                .map_err(|e| {
-                    Box::new(VaultError::Tokenizer {
-                        details: e.to_string(),
-                    })
-                })?;
-
-            let det_ocr_path = resolver
-                .resolve("resources/ocr/text-detection.rten", BaseDirectory::Resource)
-                .map_err(|e| {
-                    Box::new(VaultError::OcrExecution {
-                        details: e.to_string(),
-                    })
-                })?;
-
-            let rec_ocr_path = resolver
-                .resolve(
-                    "resources/ocr/text-recognition.rten",
-                    BaseDirectory::Resource,
-                )
-                .map_err(|e| {
-                    Box::new(VaultError::OcrExecution {
-                        details: e.to_string(),
-                    })
-                })?;
-
-            let app_data_dir = resolver
-                .resolve("vault_storage", BaseDirectory::AppLocalData)
-                .map_err(|e| {
-                    Box::new(VaultError::DatabaseStorage {
-                        details: e.to_string(),
-                    })
-                })?;
-
-            let sqlite_db_path = app_data_dir.join("vault_ledger.sqlite3");
-
-            let model_sha256 = compute_file_sha256(&gguf_path)?;
-            let ingestor = DocumentIngestor::new(&det_ocr_path, &rec_ocr_path)?;
-            let llm_engine = GemmaExtractionEngine::load_from_disk(&gguf_path, &tokenizer_path)?;
-            let (sqlite_store, _startup_audit) =
-                SqliteLedgerStore::open_and_verify(&sqlite_db_path)?;
+            let data_dir = app.path().app_local_data_dir()?;
+            let db_path = data_dir.join("vault_storage").join("vault_ledger.sqlite3");
 
             app.manage(AppState {
-                ingestor: Arc::new(ingestor),
-                llm_engine: Arc::new(Mutex::new(llm_engine)),
-                sqlite_store: Arc::new(Mutex::new(sqlite_store)),
-                model_sha256,
+                reader: Arc::new(Mutex::new(None)),
+                reader_status: Arc::new(Mutex::new(ReaderStatus::Loading)),
+                store: Arc::new(Mutex::new(SqliteLedgerStore::open(&db_path)?)),
             });
-
+            spawn_reader_loader(app.handle().clone(), data_dir);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             ingest_and_extract_document,
+            create_manual_record,
             list_ledger_records,
+            list_audit_events,
             update_ledger_record,
             delete_ledger_record,
             verify_ledger_audit_chain,
             export_double_entry_csv,
-            verify_airgap_integrity,
+            get_vault_info,
         ])
         .run(tauri::generate_context!())
-        .expect("Fatal failure while starting air-gapped VaultLedger Tauri v2 runtime");
+        .expect("VaultLedger could not start");
 }
 
 #[cfg(test)]
@@ -455,5 +526,42 @@ mod tests {
             let expanded = expand_tilde_path(Path::new("~/Documents/invoice.pdf")).unwrap();
             assert_eq!(expanded, expected_home.join("Documents/invoice.pdf"));
         }
+    }
+
+    #[test]
+    fn period_filter_includes_both_bounds() {
+        let record = |date: &str| LedgerRecord {
+            record_id: date.to_string(),
+            source_file_name: String::new(),
+            source_sha256: NO_SOURCE_SHA256.to_string(),
+            extraction_method: "MANUAL".to_string(),
+            ingested_at_utc: "2026-10-20T10:00:00Z".to_string(),
+            document: ExtractedDocument {
+                vendor_name: "Vendor".to_string(),
+                invoice_number: None,
+                transaction_date: date.to_string(),
+                currency: "MAD".to_string(),
+                net_amount: 1.0,
+                tax_amount: 0.0,
+                total_amount: 1.0,
+                tax_rate_percent: None,
+                expense_category: crate::schema::ExpenseCategory::Other,
+                confidence_score: 1.0,
+                raw_notes: None,
+            },
+            row_audit_hash: String::new(),
+            prev_chain_hash: String::new(),
+            chain_hash: String::new(),
+        };
+        let all = ["2026-09-30", "2026-10-01", "2026-10-31", "2026-11-01"].map(record);
+        let kept = within_period(
+            all.to_vec(),
+            parse_bound(Some("2026-10-01".to_string())).unwrap(),
+            parse_bound(Some("2026-10-31".to_string())).unwrap(),
+        );
+        let ids: Vec<&str> = kept.iter().map(|r| r.record_id.as_str()).collect();
+        assert_eq!(ids, ["2026-10-01", "2026-10-31"]);
+        assert_eq!(within_period(all.to_vec(), None, None).len(), 4);
+        assert!(parse_bound(Some("October".to_string())).is_err());
     }
 }

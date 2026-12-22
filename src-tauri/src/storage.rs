@@ -3,10 +3,12 @@
 use crate::error::VaultError;
 use crate::schema::{
     amount_to_cents, cents_to_amount, compute_audit_event_hash, compute_record_chain_hash,
-    DatabaseAuditReport, ExpenseCategory, ExtractedDocument, LedgerRecord, GENESIS_CHAIN_HASH,
+    AuditEvent, DatabaseAuditReport, ExpenseCategory, ExtractedDocument, LedgerRecord,
+    GENESIS_CHAIN_HASH,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +19,14 @@ pub struct SqliteLedgerStore {
 
 impl SqliteLedgerStore {
     pub fn open_and_verify(db_path: &Path) -> Result<(Self, DatabaseAuditReport), VaultError> {
+        let store = Self::open(db_path)?;
+        let audit_report = store.verify_full_chain()?;
+        Ok((store, audit_report))
+    }
+
+    /// Opens the vault without verifying it, so the app can still start and report tampering.
+    /// Every write verifies the chain first.
+    pub fn open(db_path: &Path) -> Result<Self, VaultError> {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent).map_err(|source| VaultError::Io {
                 path: parent.to_path_buf(),
@@ -85,13 +95,10 @@ impl SqliteLedgerStore {
             details: format!("Failed to initialize SQLite schema tables: {}", err),
         })?;
 
-        let store = Self {
+        Ok(Self {
             conn,
             db_path: db_path.to_path_buf(),
-        };
-
-        let audit_report = store.verify_full_chain()?;
-        Ok((store, audit_report))
+        })
     }
 
     pub fn database_path(&self) -> &Path {
@@ -107,7 +114,9 @@ impl SqliteLedgerStore {
         ingested_at_utc: String,
         mut document: ExtractedDocument,
     ) -> Result<LedgerRecord, VaultError> {
+        self.verify_full_chain()?;
         document.validate_and_reconcile()?;
+        document.normalize_date();
 
         let tx = self
             .conn
@@ -209,7 +218,9 @@ impl SqliteLedgerStore {
         record_id: &str,
         mut updated_document: ExtractedDocument,
     ) -> Result<LedgerRecord, VaultError> {
+        self.verify_full_chain()?;
         updated_document.validate_and_reconcile()?;
+        updated_document.normalize_date();
 
         let tx = self
             .conn
@@ -300,6 +311,8 @@ impl SqliteLedgerStore {
     }
 
     pub fn delete_record(&mut self, record_id: &str) -> Result<DatabaseAuditReport, VaultError> {
+        self.verify_full_chain()?;
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -370,18 +383,68 @@ impl SqliteLedgerStore {
         Ok(results)
     }
 
+    pub fn find_by_source(&self, source_sha256: &str) -> Result<Option<LedgerRecord>, VaultError> {
+        Ok(self
+            .list_records()?
+            .into_iter()
+            .find(|record| record.source_sha256 == source_sha256))
+    }
+
+    /// The full history, newest first.
+    pub fn list_audit_events(&self) -> Result<Vec<AuditEvent>, VaultError> {
+        let storage_error = |err: rusqlite::Error| VaultError::DatabaseStorage {
+            details: format!("Failed to read ledger_audit_events: {}", err),
+        };
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT event_id, record_id, event_type, occurred_at_utc, snapshot_json, event_chain_hash
+                 FROM ledger_audit_events
+                 ORDER BY event_id DESC",
+            )
+            .map_err(storage_error)?;
+        let mut rows = stmt.query([]).map_err(storage_error)?;
+
+        let mut events = Vec::new();
+        while let Some(row) = rows.next().map_err(storage_error)? {
+            let snapshot_json: String = row.get(4).map_err(storage_error)?;
+            events.push(AuditEvent {
+                event_id: row.get(0).map_err(storage_error)?,
+                record_id: row.get(1).map_err(storage_error)?,
+                event_type: row.get(2).map_err(storage_error)?,
+                occurred_at_utc: row.get(3).map_err(storage_error)?,
+                snapshot: serde_json::from_str(&snapshot_json).map_err(|err| {
+                    VaultError::DatabaseStorage {
+                        details: format!("Unreadable history snapshot: {}", err),
+                    }
+                })?,
+                event_chain_hash: row.get(5).map_err(storage_error)?,
+            });
+        }
+        Ok(events)
+    }
+
     pub fn verify_full_chain(&self) -> Result<DatabaseAuditReport, VaultError> {
         let records = self.list_records()?;
         let mut expected_prev_hash = GENESIS_CHAIN_HASH.to_string();
 
         for mut record in records.iter().cloned() {
-            record.document.validate_and_reconcile()?;
+            // Only valid rows are ever written, so an invalid one was changed outside the app.
+            if let Err(err) = record.document.validate_and_reconcile() {
+                return Err(VaultError::DatabaseTamperDetected {
+                    record_id: record.record_id,
+                    reason: format!("A record is no longer a valid entry: {}", err),
+                    expected_hash: record.row_audit_hash,
+                    computed_hash: "none".to_string(),
+                });
+            }
 
             let computed_row_digest = record.document.compute_audit_digest(&record.record_id);
             if computed_row_digest != record.row_audit_hash {
                 return Err(VaultError::DatabaseTamperDetected {
                     record_id: record.record_id,
-                    reason: "Row field payload does not match stored row_audit_hash".to_string(),
+                    reason: "A record does not match its fingerprint".to_string(),
                     expected_hash: record.row_audit_hash,
                     computed_hash: computed_row_digest,
                 });
@@ -390,7 +453,7 @@ impl SqliteLedgerStore {
             if record.prev_chain_hash != expected_prev_hash {
                 return Err(VaultError::DatabaseTamperDetected {
                     record_id: record.record_id,
-                    reason: "Broken prev_chain_hash link in ledger_records sequence".to_string(),
+                    reason: "The link between two records is broken".to_string(),
                     expected_hash: expected_prev_hash,
                     computed_hash: record.prev_chain_hash,
                 });
@@ -407,8 +470,7 @@ impl SqliteLedgerStore {
             if computed_chain_hash != record.chain_hash {
                 return Err(VaultError::DatabaseTamperDetected {
                     record_id: record.record_id,
-                    reason: "Stored chain_hash does not match recomputed SHA-256 chain link"
-                        .to_string(),
+                    reason: "A record does not match its place in the chain".to_string(),
                     expected_hash: record.chain_hash,
                     computed_hash: computed_chain_hash,
                 });
@@ -436,6 +498,9 @@ impl SqliteLedgerStore {
 
         let mut expected_prev_event_hash = GENESIS_CHAIN_HASH.to_string();
         let mut events_count = 0usize;
+        // Replaying the history gives the rows that should exist now. This catches rows removed
+        // from the end of the table, which leave every remaining chain link intact.
+        let mut expected_rows: HashMap<String, String> = HashMap::new();
 
         while let Some(row) = event_rows
             .next()
@@ -468,7 +533,7 @@ impl SqliteLedgerStore {
             if prev_event_hash != expected_prev_event_hash {
                 return Err(VaultError::DatabaseTamperDetected {
                     record_id,
-                    reason: "Audit event log prev_event_hash link broken".to_string(),
+                    reason: "The link between two history entries is broken".to_string(),
                     expected_hash: expected_prev_event_hash,
                     computed_hash: prev_event_hash,
                 });
@@ -486,7 +551,7 @@ impl SqliteLedgerStore {
             if computed_event_hash != event_chain_hash {
                 return Err(VaultError::DatabaseTamperDetected {
                     record_id,
-                    reason: "Audit event log event_chain_hash mismatch".to_string(),
+                    reason: "An entry in the history does not match its fingerprint".to_string(),
                     expected_hash: event_chain_hash,
                     computed_hash: computed_event_hash,
                 });
@@ -494,6 +559,31 @@ impl SqliteLedgerStore {
 
             expected_prev_event_hash = event_chain_hash;
             events_count += 1;
+            if event_type == "DELETE" {
+                expected_rows.remove(&record_id);
+            } else {
+                expected_rows.insert(record_id, row_audit_hash);
+            }
+        }
+
+        for record in &records {
+            let expected = expected_rows.remove(&record.record_id);
+            if expected.as_deref() != Some(record.row_audit_hash.as_str()) {
+                return Err(VaultError::DatabaseTamperDetected {
+                    record_id: record.record_id.clone(),
+                    reason: "A record does not match the last change in its history".to_string(),
+                    expected_hash: expected.unwrap_or_else(|| "none".to_string()),
+                    computed_hash: record.row_audit_hash.clone(),
+                });
+            }
+        }
+        if let Some((record_id, expected_hash)) = expected_rows.into_iter().next() {
+            return Err(VaultError::DatabaseTamperDetected {
+                record_id,
+                reason: "A record is in the history but missing from the ledger".to_string(),
+                expected_hash,
+                computed_hash: "none".to_string(),
+            });
         }
 
         Ok(DatabaseAuditReport {
@@ -1000,5 +1090,86 @@ mod tests {
             err,
             VaultError::DatabaseTamperDetected { ref record_id, .. } if record_id == "rec-1"
         ));
+    }
+
+    fn insert_sample(store: &mut SqliteLedgerStore, id: &str, vendor: &str, source: &str) {
+        store
+            .insert_record(
+                id.to_string(),
+                format!("{}.pdf", id),
+                source.repeat(64),
+                "PDF_NATIVE_STREAM".to_string(),
+                "2026-10-20T10:00:00Z".to_string(),
+                sample_doc(vendor, "MAD", 100.0, 20.0),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn detects_newest_row_removed_and_refuses_further_writes() {
+        let tmp = TempDbDir::new("tamper_tail");
+        let db_path = tmp.db_path();
+        let mut store = SqliteLedgerStore::open(&db_path).unwrap();
+        insert_sample(&mut store, "rec-1", "Vendor A", "a");
+        insert_sample(&mut store, "rec-2", "Vendor B", "b");
+        drop(store);
+
+        let raw_conn = Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute("DELETE FROM ledger_records WHERE record_id = 'rec-2'", [])
+            .unwrap();
+        drop(raw_conn);
+
+        // The vault still opens, so the app can show what is wrong.
+        let mut store = SqliteLedgerStore::open(&db_path).unwrap();
+        assert!(matches!(
+            store.verify_full_chain(),
+            Err(VaultError::DatabaseTamperDetected { ref record_id, .. }) if record_id == "rec-2"
+        ));
+        assert!(matches!(
+            store.delete_record("rec-1"),
+            Err(VaultError::DatabaseTamperDetected { .. })
+        ));
+        assert_eq!(store.list_records().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn lists_history_newest_first_and_finds_records_by_source() {
+        let tmp = TempDbDir::new("history");
+        let mut store = SqliteLedgerStore::open(&tmp.db_path()).unwrap();
+        insert_sample(&mut store, "rec-1", "Vendor A", "a");
+        store
+            .update_record("rec-1", sample_doc("Vendor A2", "MAD", 50.0, 10.0))
+            .unwrap();
+
+        let found = store.find_by_source(&"a".repeat(64)).unwrap().unwrap();
+        assert_eq!(found.document.vendor_name, "Vendor A2");
+        assert!(store.find_by_source(&"b".repeat(64)).unwrap().is_none());
+
+        store.delete_record("rec-1").unwrap();
+        let events = store.list_audit_events().unwrap();
+        let kinds: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
+        assert_eq!(kinds, ["DELETE", "UPDATE", "INSERT"]);
+        assert_eq!(events[2].snapshot.document.vendor_name, "Vendor A");
+    }
+
+    #[test]
+    fn pads_dates_on_write() {
+        let tmp = TempDbDir::new("dates");
+        let mut store = SqliteLedgerStore::open(&tmp.db_path()).unwrap();
+        let mut doc = sample_doc("Vendor A", "MAD", 100.0, 20.0);
+        doc.transaction_date = "2026-1-5".to_string();
+        let record = store
+            .insert_record(
+                "rec-1".to_string(),
+                "a.pdf".to_string(),
+                "a".repeat(64),
+                "MANUAL".to_string(),
+                "2026-10-20T10:00:00Z".to_string(),
+                doc,
+            )
+            .unwrap();
+        assert_eq!(record.document.transaction_date, "2026-01-05");
+        assert!(store.verify_full_chain().unwrap().integrity_valid);
     }
 }
